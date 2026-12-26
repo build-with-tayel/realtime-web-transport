@@ -1,10 +1,11 @@
 using System.Globalization;
 using OrderTracker.Interfaces.Orders;
 using OrderTracker.Models.Orders;
+using OrderTracker.Services.Transport;
 
 namespace OrderTracker.Services.Orders;
 
-public sealed class InMemoryOrderStore : IOrderStore
+public sealed class InMemoryOrderStore(OrderSubscriptionRegistry registry) : IOrderStore
 {
     private readonly object _gate = new();
     private readonly Dictionary<string, Order> _orders = new();
@@ -60,6 +61,7 @@ public sealed class InMemoryOrderStore : IOrderStore
 
             _orders[id] = order;
             changed = true;
+            registry.Publish(order);
             return true;
         }
     }

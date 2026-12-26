@@ -13,7 +13,12 @@
         "ASPNETCORE_ENVIRONMENT": "Development"
       },
       "console": "integratedTerminal",
-      "justMyCode": true
+      "justMyCode": true,
+      "serverReadyAction": {
+        "action": "openExternally",
+        "pattern": "\\bNow listening on:\\s+(http://localhost:5069)",
+        "uriFormat": "%s/swagger"
+      }
     },
     {
       "name": "Backend: Debug API (macOS QUIC)",
@@ -28,7 +33,12 @@
         "DYLD_LIBRARY_PATH": "/opt/homebrew/opt/libmsquic/lib"
       },
       "console": "integratedTerminal",
-      "justMyCode": true
+      "justMyCode": true,
+      "serverReadyAction": {
+        "action": "openExternally",
+        "pattern": "\\bNow listening on:\\s+(http://localhost:5069)",
+        "uriFormat": "%s/swagger"
+      }
     }
   ]
 }

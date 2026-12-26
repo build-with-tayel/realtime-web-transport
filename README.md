@@ -14,15 +14,15 @@ Verified on December 26, 2026, using macOS 26.2 on arm64, .NET SDK 11.0.101, ASP
 | Expo Go | Native JavaScript capability probe on iOS | `WebTransport: undefined`, `WebSocket: function`, `Fetch: function`. |
 | Azure App Service | Documented HTTP/2 configuration and frontend architecture | Native WebTransport ingress remains unverified. App Service is suitable for the separately named WebSocket fallback. |
 
-Kestrel's WebTransport API is experimental and has known compatibility limitations with some standards-based clients. The working Chrome spike proves one server-initiated unidirectional stream on a local HTTP/3 session. Datagram support, other clients, native Expo libraries and live Azure hosting require additional verification.
+Kestrel's WebTransport API is experimental and has known compatibility limitations with some standards-based clients. The Chrome spike proves one server-initiated unidirectional stream on a local HTTP/3 session. The order demo also verifies a client-initiated bidirectional subscribe stream and server-initiated status stream. Datagram delivery, other clients, native Expo libraries and live Azure hosting require additional verification.
 
 ### Local transport decision
 
-- **WebTransport:** browser demo over HTTP/3, using the experimental Kestrel feature.
-- **WebSocket fallback:** native Expo order tracking through the planned `/ws-fallback` endpoint, with independent connection labels and diagnostics.
+- **WebTransport:** browser demo over HTTP/3, using the experimental Kestrel feature. The endpoint is enabled in Development with QUIC available.
+- **WebSocket fallback:** native Expo order tracking through the `/ws-fallback` endpoint, with independent connection labels and diagnostics.
 - **Azure:** plan the fallback hosting path. Native WebTransport requires a separately validated hosting path with end-to-end UDP/QUIC support. Cloud deployment remains deferred.
 
-The paths will consume the same order snapshots and message contract. Both transport endpoints and their subscriber registry are planned for the next backend tasks.
+Both endpoints consume the same order snapshots and message contract through a per-order subscription registry.
 
 References: [Kestrel HTTP/3](https://learn.microsoft.com/aspnet/core/fundamentals/servers/kestrel/http3), [MsQuic platform requirements](https://learn.microsoft.com/dotnet/fundamentals/networking/quic/quic-overview), [Kestrel WebTransport sample](https://github.com/dotnet/aspnetcore/blob/main/docs/WebTransport.md), [WebTransport interoperability issue](https://github.com/dotnet/aspnetcore/issues/70384), [React Native networking](https://reactnative.dev/docs/network), [Azure App Service configuration](https://learn.microsoft.com/azure/app-service/configure-common), [Azure Application Gateway HTTP/3 preview](https://learn.microsoft.com/azure/application-gateway/http3-quic-support).
 
@@ -47,7 +47,7 @@ dotnet run --project apps/backend
 
 | Local listener | Protocol |
 | --- | --- |
-| `http://localhost:5069` | HTTP/1.1 REST helpers and future WebSocket fallback |
+| `http://localhost:5069` | HTTP/1.1 REST helpers and WebSocket fallback |
 | `https://localhost:7069` | TLS with HTTP/1.1, HTTP/2 and HTTP/3 when QUIC is available |
 
 When QUIC is available, Development generates an in-memory ECDSA certificate valid for ten days with a new SHA-256 fingerprint on each start. Use the printed fingerprint for exact certificate pinning. This also avoids the TLS handshake failure observed with the default RSA development certificate on the tested macOS/MsQuic setup. On systems without QUIC, Kestrel uses its ordinary HTTPS development certificate and TCP HTTP protocols.
@@ -94,9 +94,34 @@ curl -fsS -X POST http://localhost:5069/orders/ORD-0001/advance
 
 Orders start at Placed (version 0), then advance through Preparing, OnTheWay and Delivered (version 3). Advancing a delivered order returns the terminal snapshot without changing its version. Unknown order IDs return HTTP 404.
 
+## Swagger and streaming demo
+
+Swagger UI is available in Development and Staging at `http://localhost:5069/swagger/index.html` (OpenAPI JSON at `/openapi/v1.json`).
+
+1. Execute `POST /orders` in Swagger and copy the returned order ID.
+2. Open [the WebTransport browser demo](http://localhost:5069/webtransport-demo) in Chrome with QUIC enabled. Enter the order ID and connect.
+3. In another terminal, start the fallback watcher with Node.js 22+:
+
+   ```sh
+   node scripts/watch-fallback.mjs ORD-0001
+   ```
+
+   Replace the ID with your newly created order ID. For a deployed HTTPS API, set `WS_FALLBACK_URL=wss://<host>/ws-fallback`.
+
+4. Execute `POST /orders/{id}/advance` three times in Swagger. Both clients receive Placed, Preparing, OnTheWay and Delivered with versions 0–3.
+5. Check the backend log for `WebTransport` and `WebSocketFallback` subscription events and a final subscriber count of zero.
+
+The browser uses a local certificate pin supplied by the development endpoint. The WebSocket fallback remains available when QUIC is unavailable.
+
+### Stream experiment
+
+The browser opens a **bidirectional** stream to send its subscription and heartbeat messages. The server opens a **unidirectional** stream to send versioned order snapshots. This experiment verifies real HTTP/3 WebTransport stream creation and delivery.
+
+The installed ASP.NET Core 11.0.1 `IWebTransportSession` API exposes `AcceptStreamAsync`, `OpenUnidirectionalStreamAsync` and `Abort`. It has no public datagram send/receive operation. The experimental Kestrel switch also enables HTTP/3 datagram negotiation; application-level datagram delivery remains deferred. See [IWebTransportSession](https://learn.microsoft.com/dotnet/api/microsoft.aspnetcore.http.features.iwebtransportsession) and [datagram support tracking](https://github.com/dotnet/aspnetcore/issues/42784).
+
 ## Transport message contract
 
-The planned transports share UTF-8 JSON messages with explicit discriminators. WebTransport streams will delimit messages with a newline; WebSocket will send one JSON message per text message.
+The transports share UTF-8 JSON messages with explicit discriminators. WebTransport streams delimit messages with a newline; WebSocket sends one JSON object per text message. One subscription per session or socket is supported, and a subscription message is limited to 4 KiB.
 
 Subscribe:
 
@@ -115,6 +140,14 @@ Error:
 ```json
 {"type":"error","code":"order_not_found","message":"Order not found."}
 ```
+
+WebTransport heartbeat (send every five seconds on the open subscribe stream):
+
+```json
+{"type":"ping"}
+```
+
+The server waits up to ten seconds for the initial subscription, sends the current snapshot and publishes only newer versions for that order. It closes a delivered subscription and unregisters it upon disconnect. WebTransport uses a 15-second heartbeat timeout to bound cleanup even if the experimental implementation delays a close notification. WebSocket uses protocol-level keepalive pings and close handshakes.
 
 Contract records are in [Contracts/Transport](apps/backend/Contracts/Transport). The status and version originate from the in-memory order store.
 
