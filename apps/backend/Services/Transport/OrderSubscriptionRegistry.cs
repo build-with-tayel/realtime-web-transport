@@ -1,6 +1,7 @@
 using System.Threading.Channels;
 using OrderTracker.Models.Orders;
 using OrderTracker.Models.Transport;
+using OrderTracker.Services.Observability;
 
 namespace OrderTracker.Services.Transport;
 
@@ -26,6 +27,7 @@ public sealed class OrderSubscriptionRegistry(ILogger<OrderSubscriptionRegistry>
             }
 
             subscribers.Add(channel);
+            TransportMetrics.SubscriptionOpened(transport);
             logger.LogInformation("{Transport} subscribed to {OrderId}. Subscribers: {Count}", transport, orderId, subscribers.Count);
         }
 
@@ -61,6 +63,7 @@ public sealed class OrderSubscriptionRegistry(ILogger<OrderSubscriptionRegistry>
             var subscribers = _subscribers[orderId];
             subscribers.Remove(channel);
             channel.Writer.TryComplete();
+            TransportMetrics.SubscriptionClosed(transport);
             logger.LogInformation("{Transport} unsubscribed from {OrderId}. Subscribers: {Count}", transport, orderId, subscribers.Count);
 
             if (subscribers.Count == 0)

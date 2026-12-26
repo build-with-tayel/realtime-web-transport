@@ -1,0 +1,249 @@
+name: Pull request quality
+
+on:
+  pull_request:
+    branches:
+      - dev
+      - staging
+      - prod
+    types:
+      - opened
+      - edited
+      - synchronize
+      - reopened
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-quality-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pull-request:
+    name: Pull request metadata
+    runs-on: ubuntu-latest
+    env:
+      PR_BASE: ${{ github.base_ref }}
+      PR_BODY: ${{ github.event.pull_request.body }}
+      PR_HEAD: ${{ github.head_ref }}
+      PR_TITLE: ${{ github.event.pull_request.title }}
+    steps:
+      - name: Check title and description
+        shell: bash
+        run: |
+          title_pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+'
+
+          if [[ ! "$PR_TITLE" =~ $title_pattern ]]; then
+            echo "PR title must follow Conventional Commits, for example: feat(api): add orders endpoint"
+            exit 1
+          fi
+
+          body_without_whitespace="${PR_BODY//[[:space:]]/}"
+          if (( ${#body_without_whitespace} < 20 )); then
+            echo "PR description must explain the change and its verification."
+            exit 1
+          fi
+
+      - name: Check promotion path
+        shell: bash
+        run: |
+          case "$PR_BASE" in
+            dev)
+              if [[ "$PR_HEAD" == "dev" || "$PR_HEAD" == "staging" || "$PR_HEAD" == "prod" || "$PR_HEAD" == "main" ]]; then
+                echo "Only feature branches can target dev."
+                exit 1
+              fi
+              ;;
+            staging)
+              if [[ "$PR_HEAD" != "dev" ]]; then
+                echo "Only dev can promote to staging."
+                exit 1
+              fi
+              ;;
+            prod)
+              if [[ "$PR_HEAD" != "staging" ]]; then
+                echo "Only staging can promote to prod."
+                exit 1
+              fi
+              ;;
+          esac
+
+  backend:
+    name: Backend quality and security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Restore dependencies
+        run: dotnet restore apps/backend/OrderTracker.sln
+
+      - name: Verify formatting
+        run: dotnet format apps/backend/OrderTracker.sln --verify-no-changes --no-restore
+
+      - name: Build backend
+        run: dotnet build apps/backend/OrderTracker.sln --configuration Release --no-restore
+
+      - name: Test backend
+        run: dotnet test apps/backend/OrderTracker.sln --configuration Release --no-build
+
+      - name: Install Node.js for WebSocket fallback smoke test
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Smoke test WebSocket fallback in hosted configuration
+        shell: bash
+        run: |
+          ASPNETCORE_ENVIRONMENT=Staging Transport__EnableExperimentalWebTransport=false \
+            Kestrel__Endpoints__Http__Url=http://127.0.0.1:5069 Kestrel__Endpoints__Http__Protocols=Http1 \
+            dotnet apps/backend/bin/Release/net11.0/OrderTracker.dll --contentRoot "$GITHUB_WORKSPACE/apps/backend" &
+          api_pid=$!
+          trap 'kill "$api_pid" 2>/dev/null || true; wait "$api_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..60}; do
+            if curl --fail --silent --max-time 5 http://127.0.0.1:5069/health; then
+              break
+            fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:5069/swagger/index.html >/dev/null
+          API_BASE_URL=http://127.0.0.1:5069 EXPECT_WEBTRANSPORT_ENABLED=false node scripts/smoke-fallback.mjs
+          node --check scripts/watch-fallback.mjs
+
+      - name: Check NuGet vulnerabilities
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/nuget-vulnerabilities.json"
+          dotnet package list \
+            --project apps/backend/OrderTracker.sln \
+            --vulnerable \
+            --include-transitive \
+            --no-restore \
+            --format json \
+            --output-version 1 > "$report"
+
+          cat "$report"
+          vulnerability_count=$(jq '[.. | objects | .vulnerabilities? // empty | .[]] | length' "$report")
+          if (( vulnerability_count > 0 )); then
+            echo "Found $vulnerability_count vulnerable NuGet package reference(s)."
+            exit 1
+          fi
+
+  native-webtransport:
+    name: Local HTTP/3 WebTransport smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: scripts/package-lock.json
+      - name: Install MsQuic
+        shell: bash
+        run: |
+          sudo apt-get update
+          if ! sudo apt-get install -y libmsquic; then
+            curl --fail --silent --show-error --location https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb --output "$RUNNER_TEMP/packages-microsoft-prod.deb"
+            sudo dpkg -i "$RUNNER_TEMP/packages-microsoft-prod.deb"
+            sudo apt-get update
+            sudo apt-get install -y libmsquic
+          fi
+      - name: Install browser test dependencies
+        working-directory: scripts
+        run: |
+          npm ci
+          npx playwright install --with-deps --no-shell chromium
+          npm audit --audit-level=high
+      - name: Build backend and capability probes
+        run: |
+          dotnet build apps/backend/OrderTracker.sln --configuration Release
+          dotnet build spikes/Http3Probe --configuration Release
+          dotnet build spikes/WebTransportProbe --configuration Release
+      - name: Verify native HTTP/3 and WebTransport
+        shell: bash
+        run: |
+          ASPNETCORE_ENVIRONMENT=Development dotnet apps/backend/bin/Release/net11.0/OrderTracker.dll --contentRoot "$GITHUB_WORKSPACE/apps/backend" &
+          api_pid=$!
+          trap 'kill "$api_pid" 2>/dev/null || true; wait "$api_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..60}; do
+            if curl --fail --silent --max-time 5 http://localhost:5069/health; then
+              break
+            fi
+            sleep 1
+          done
+          certificate_hash=$(curl --fail --silent http://localhost:5069/webtransport-config | jq -er '.certificateHash')
+          dotnet run --project spikes/Http3Probe --configuration Release --no-build -- https://localhost:7069/transport "$certificate_hash"
+          npm --prefix scripts run smoke:webtransport
+
+  mobile:
+    name: Mobile quality and security
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/mobile
+    env:
+      EXPO_PUBLIC_API_URL: http://localhost:5069
+      EXPO_PUBLIC_WS_FALLBACK_URL: ws://localhost:5069/ws-fallback
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/mobile/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint mobile
+        run: npm run lint
+
+      - name: Check TypeScript
+        run: npx tsc --noEmit
+
+      - name: Check Expo project
+        run: npx expo-doctor
+
+      - name: Build iOS bundle
+        run: npx expo export --platform ios --output-dir "$RUNNER_TEMP/expo-ios"
+
+      - name: Build Android bundle
+        run: npx expo export --platform android --output-dir "$RUNNER_TEMP/expo-android"
+
+      # The Expo SDK currently has moderate transitive advisories. Report all
+      # findings and fail the check for high or critical advisories.
+      - name: Check npm vulnerabilities
+        run: npm audit --audit-level=high
+
+  infrastructure:
+    name: Bicep quality
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Build Bicep template
+        run: az bicep build --file infra/main.bicep --outfile "$RUNNER_TEMP/main.json"
+
+      - name: Build Bicep parameters
+        shell: bash
+        run: |
+          for environment in dev staging prod; do
+            az bicep build-params \
+              --file "infra/$environment.bicepparam" \
+              --outfile "$RUNNER_TEMP/$environment.json"
+          done
