@@ -2,17 +2,56 @@
 
 An educational order tracker exploring WebTransport over HTTP/3 and a separately identified WebSocket fallback for mobile clients.
 
+## Architecture
+
+WebTransport provides long-lived sessions over HTTP/3, which runs on QUIC with encrypted UDP transport. A session can carry independent reliable streams in either direction and can also support unreliable datagrams. The browser demo exercises reliable streams, while the native Expo app uses a persistent WebSocket over TCP.
+
+```mermaid
+flowchart LR
+    subgraph Clients
+        Browser["Chrome browser companion"]
+        Mobile["Expo mobile"]
+        Swagger["Swagger UI"]
+    end
+    subgraph API["ASP.NET Core API"]
+        WT["WebTransport endpoint"]
+        WS["WebSocket fallback"]
+        REST["REST order helpers"]
+        Stream["Order stream service"]
+        Store["In-memory order store"]
+        Registry["Per-order subscriber registry"]
+        Metrics["Transport-tagged metrics"]
+    end
+    Browser <-->|"HTTP/3 - QUIC + TLS"| WT
+    Mobile <-->|"WS(S) - TCP"| WS
+    Mobile -->|"POST /orders"| REST
+    Swagger -->|"Create, get, advance"| REST
+    REST --> Store
+    Store -->|"Publish versioned snapshots"| Registry
+    WT <-->|"Subscribe and status"| Stream
+    WS <-->|"Subscribe and status"| Stream
+    Stream -->|"Read current snapshot"| Store
+    Registry -->|"Targeted updates"| Stream
+    Registry --> Metrics
+    Stream --> Metrics
+```
+
+The registry maintains one bounded snapshot queue per subscriber. Registering before reading the initial snapshot protects against an advance occurring during subscription. The stream service skips versions already seen, sends the delivered snapshot and disposes the subscription.
+
+See [WebTransport API](https://developer.mozilla.org/en-US/docs/Web/API/WebTransport_API) and [QUIC (RFC 9000)](https://www.rfc-editor.org/rfc/rfc9000.html).
+
 ## Capability spike
 
-Verified on December 26, 2026, using macOS 26.2 on arm64, .NET SDK 11.0.101, ASP.NET Core 11.0.1, MsQuic 2.6.5, Chrome 159.0.8154.113 and Expo SDK 58 / React Native 0.88.2 on an iPhone 17 Pro simulator.
+Verified on December 26, 2026, using macOS 26.2 on arm64, .NET SDK 11.0.101, ASP.NET Core 11.0.1, MsQuic 2.6.5, Chrome 159.0.8154.113, pinned Chromium 161.0.8219.4 and Expo SDK 58 / React Native 0.88.2 on an iPhone 17 Pro simulator.
 
 | Capability | Evidence | Result |
 | --- | --- | --- |
 | .NET QUIC | `QuicListener.IsSupported`, `QuicConnection.IsSupported` | Both returned true with MsQuic installed and its library path configured. |
 | HTTP/3 and TLS | Exact HTTP/3 .NET client request to `/transport` | HTTP/3.0, HTTPS true. |
-| Kestrel WebTransport | Experimental feature switch, Chrome WebTransport API, server-initiated stream | Chrome received `webtransport-ok`; backend reported HTTP/3 and WebTransport true. |
+| Kestrel WebTransport | Experimental feature switch, Chrome WebTransport API, server-initiated stream | Chrome received `webtransport-ok`; backend reported HTTP/3 and WebTransport true. The complete order smoke also passed in pinned Chromium. |
 | Expo Go | Native JavaScript capability probe on iOS | `WebTransport: undefined`, `WebSocket: function`, `Fetch: function`. |
-| Azure App Service | Documented HTTP/2 configuration and frontend architecture | Native WebTransport ingress remains unverified. App Service is suitable for the separately named WebSocket fallback. |
+| Linux CI | MsQuic installation, exact HTTP/3 probe and pinned Chromium smoke | Native WebTransport job passed on the [infrastructure PR](https://github.com/build-with-tayel/realtime-web-transport/actions/runs/51997604170/job/160770007450). |
+| Azure App Service | Documented HTTP/2 configuration and frontend architecture, compiled Bicep and local hosted-profile smoke | Native WebTransport ingress remains unverified. App Service is the modeled WebSocket fallback host; live deployment remains deferred. |
 
 Kestrel's WebTransport API is experimental and has known compatibility limitations with some standards-based clients. The Chrome spike proves one server-initiated unidirectional stream on a local HTTP/3 session. The order demo also verifies a client-initiated bidirectional subscribe stream and server-initiated status stream. Datagram delivery, other clients, native Expo libraries and live Azure hosting require additional verification.
 
@@ -22,7 +61,7 @@ Kestrel's WebTransport API is experimental and has known compatibility limitatio
 - **WebSocket fallback:** native Expo order tracking through the `/ws-fallback` endpoint, with independent connection labels and diagnostics. The Expo app displays a capability badge and live progress.
 - **Azure:** plan the fallback hosting path. Native WebTransport requires a separately validated hosting path with end-to-end UDP/QUIC support. Cloud deployment remains deferred.
 
-Both endpoints consume the same order snapshots and message contract through a per-order subscription registry.
+Both endpoints consume the same order snapshots and message contract. See [ADR 001](docs/adr-001-use-webtransport-and-websocket-fallback.md).
 
 References: [Kestrel HTTP/3](https://learn.microsoft.com/aspnet/core/fundamentals/servers/kestrel/http3), [MsQuic platform requirements](https://learn.microsoft.com/dotnet/fundamentals/networking/quic/quic-overview), [Kestrel WebTransport sample](https://github.com/dotnet/aspnetcore/blob/main/docs/WebTransport.md), [WebTransport interoperability issue](https://github.com/dotnet/aspnetcore/issues/70384), [React Native networking](https://reactnative.dev/docs/network), [Azure App Service configuration](https://learn.microsoft.com/azure/app-service/configure-common), [Azure Application Gateway HTTP/3 preview](https://learn.microsoft.com/azure/application-gateway/http3-quic-support).
 
@@ -96,26 +135,59 @@ Orders start at Placed (version 0), then advance through Preparing, OnTheWay and
 
 ## Swagger and streaming demo
 
+### Lifecycle
+
+```mermaid
+sequenceDiagram
+    participant Expo as Expo mobile
+    participant REST as REST API
+    participant Swagger as Swagger UI
+    participant Store as Order store
+    participant Registry as Subscription registry
+    participant WT as WebTransport browser
+    Expo->>REST: POST /orders
+    REST->>Store: Create order
+    REST-->>Expo: Placed v0
+    Expo->>Registry: WebSocket fallback subscribe
+    Registry-->>Expo: Status Placed v0
+    WT->>Registry: HTTP/3 session + bidirectional subscribe
+    Registry-->>WT: Unidirectional status stream, Placed v0
+    Note over WT,Registry: Ping on subscribe stream every 5 seconds
+    loop Advance three times
+        Swagger->>REST: POST /orders/id/advance
+        REST->>Store: Advance order
+        Store->>Registry: Publish newer version
+        Registry-->>WT: Status JSON line
+        Registry-->>Expo: Status JSON message
+    end
+    Registry-->>WT: Delivered v3 and stream FIN
+    Registry-->>Expo: Delivered v3 and normal close
+    Note over Registry: Both subscriptions released
+```
+
 Swagger UI is available in Development and Staging at `http://localhost:5069/swagger/index.html` (OpenAPI JSON at `/openapi/v1.json`).
 
-1. Execute `POST /orders` in Swagger and copy the returned order ID.
-2. Open [the WebTransport browser demo](http://localhost:5069/webtransport-demo) in Chrome with QUIC enabled. Enter the order ID and connect.
-3. In another terminal, start the fallback watcher with Node.js 22+:
+1. Start the backend with MsQuic available. Open [Swagger UI](http://localhost:5069/swagger/index.html) and [the browser demo](http://localhost:5069/webtransport-demo) in Chrome.
+2. Start the Expo app using the commands below. Tap **Create order** and copy the ID from its progress card. Alternatively, create an order in Swagger for a browser-only demonstration.
+3. Enter that same order ID in the browser companion and select **Connect**. The companion fetches its local certificate fingerprint, establishes the WebTransport session and displays the initial Placed snapshot. Expo displays Connected with its WebSocket fallback badge.
+4. In Swagger, execute `POST /orders/{id}/advance` three times, using the returned ID each time. Both active clients display Placed, Preparing, OnTheWay and Delivered with versions 0–3.
+5. Confirm Completed in the browser and Expo, and a subscriber count of zero in the backend logs. The browser closes its WebTransport session and the mobile app closes its WebSocket.
 
-   ```sh
-   node scripts/watch-fallback.mjs ORD-0001
-   ```
+A terminal can also subscribe to the same order instead of, or alongside, Expo:
 
-   Replace the ID with your newly created order ID. For a deployed HTTPS API, set `WS_FALLBACK_URL=wss://<host>/ws-fallback`.
+```sh
+node scripts/watch-fallback.mjs ORD-0001
+```
 
-4. Execute `POST /orders/{id}/advance` three times in Swagger. Both clients receive Placed, Preparing, OnTheWay and Delivered with versions 0–3.
-5. Check the backend log for `WebTransport` and `WebSocketFallback` subscription events and a final subscriber count of zero.
-
-The browser uses a local certificate pin supplied by the development endpoint. The WebSocket fallback remains available when QUIC is unavailable.
+Replace `ORD-0001` with the actual ID. For a deployed HTTPS API, set `WS_FALLBACK_URL=wss://<host>/ws-fallback`. The fallback remains available without QUIC.
 
 ### Stream experiment
 
 The browser opens a **bidirectional** stream to send its subscription and heartbeat messages. The server opens a **unidirectional** stream to send versioned order snapshots. This experiment verifies real HTTP/3 WebTransport stream creation and delivery.
+
+Reliable streams carry ordered bytes within each stream. Bidirectional streams allow reads and writes; unidirectional streams have a single sending direction. The app puts one complete JSON message on each newline, because a stream read can split or combine messages.
+
+Datagrams are an alternative for transient information such as live game positions or sensor samples where the newest value can replace a lost packet. QUIC datagrams have no transport-level retransmission and may arrive out of order. The order tracker uses reliable snapshots. See [QUIC datagrams (RFC 9221)](https://www.rfc-editor.org/rfc/rfc9221.html).
 
 The installed ASP.NET Core 11.0.1 `IWebTransportSession` API exposes `AcceptStreamAsync`, `OpenUnidirectionalStreamAsync` and `Abort`. It has no public datagram send/receive operation. The experimental Kestrel switch also enables HTTP/3 datagram negotiation; application-level datagram delivery remains deferred. See [IWebTransportSession](https://learn.microsoft.com/dotnet/api/microsoft.aspnetcore.http.features.iwebtransportsession) and [datagram support tracking](https://github.com/dotnet/aspnetcore/issues/42784).
 
@@ -220,3 +292,58 @@ npm --prefix scripts run smoke:webtransport
 The fallback smoke verifies two independent orders, all four versions and normal closure. The native smoke checks the experimental endpoint configuration, Chrome-compatible WebTransport connection, all four versions and stream completion. It requires QUIC support. Set `PLAYWRIGHT_BROWSER_CHANNEL=chrome` to use an installed Chrome browser.
 
 Deployment workflows are prepared for dev, staging and prod. Automatic deployment remains disabled. See [Azure deployment preparation](docs/azure-deployment.md) for environment configuration, TLS, pricing, OIDC, what-if and diagnostics.
+
+## WebTransport vs. WebSocket
+
+| Aspect | Browser WebTransport | Expo WebSocket fallback |
+| --- | --- | --- |
+| Underlying transport | HTTP/3 over QUIC/UDP with TLS | WebSocket upgrade over TCP; WSS uses TLS |
+| Application primitives | One client bidirectional subscribe stream and one server unidirectional status stream per order | One bidirectional message socket per order |
+| Delivery | Reliable, ordered bytes within each stream | Reliable, ordered messages on the socket |
+| Multiplexing | Independent QUIC streams can share a connection; this demo uses two streams per session | Application-defined multiplexing on a socket; this demo uses one per order |
+| Framing | UTF-8 JSON lines, parsed across chunks | One UTF-8 JSON message per WebSocket message |
+| Datagram support | Protocol supports unreliable datagrams; the installed server API leaves application datagram access deferred | Reliable messages |
+| Idle traffic in this demo | Application heartbeat every 5 seconds, 15-second idle cleanup | Protocol keepalive configured for 30 seconds, 15-second pong timeout |
+| Snapshot delivery | Initial snapshot plus three updates for a complete order | The same four versioned snapshots |
+| Browser / mobile reach | Verified Chrome 159, Chromium 161 and Linux CI | Verified Expo SDK 58 iOS simulator and Node.js fallback watcher |
+| Hosting | Local experimental Kestrel, working MsQuic, UDP/QUIC and certificate pinning | App Service HTTPS/WSS hosting model, locally validated |
+| Reconnection | Browser reconnects manually to obtain the current snapshot | Bounded exponential retry, latest snapshot on resubscribe |
+
+QUIC's independent streams can reduce head-of-line blocking between streams when packet loss occurs. Congestion and flow control still affect the shared connection, and each reliable stream preserves byte ordering. The local smoke tests established functional delivery and protocol negotiation. Quantitative latency, throughput and packet-loss comparisons require controlled benchmarks. See [QUIC transport (RFC 9000)](https://www.rfc-editor.org/rfc/rfc9000.html) and [QUIC applicability (RFC 9308)](https://www.rfc-editor.org/rfc/rfc9308.html).
+
+### Trade-offs
+
+- **Latency and concurrency:** HTTP/3 gives independent streams and opportunities for efficient transport multiplexing. This simple order feed uses a single subscription per order and therefore has limited opportunity to benefit from multiple concurrent streams.
+- **Delivery semantics:** Reliable streams are appropriate for these state updates. Versioned current snapshots support recovery after disconnects, while full event replay would require durable storage.
+- **Resource usage:** Each active subscription owns a bounded queue of up to 64 snapshots. The one-instance in-memory architecture needs shared storage and distributed fan-out before horizontal scaling.
+- **Client compatibility:** The experimental Kestrel implementation and browser API require compatible versions, QUIC support and certificate handling. Expo Go's runtime capability probe supports the WebSocket fallback.
+- **Hosting and cost:** Azure App Service has a prepared single-worker fallback configuration. The estimated Linux B1 hosting cost is $12.41/month per environment before telemetry and traffic charges ([cost estimate](docs/azure-deployment.md#estimated-monthly-cost)). Native WebTransport hosting requires a separately verified QUIC-capable ingress path; its cost has not been estimated.
+- **Operational complexity:** The local native transport needs MsQuic, TLS, UDP reachability and session/stream diagnostics. The fallback uses the platform-managed HTTPS/WSS certificate and established WebSocket infrastructure.
+
+**Verdict:** WebTransport is a compelling experiment for clients that need concurrent independent streams and potentially unreliable real-time data. For this order tracker, the WebSocket fallback provides an established native mobile path and a simpler Azure hosting model. The browser companion establishes the real HTTP/3 path on tested platforms.
+
+## Final verification
+
+The final local verification passed:
+
+- 29 xUnit tests, Release build and publish, formatting and both capability-probe builds.
+- Exact HTTP/3 diagnostic and pinned Chromium WebTransport smoke, plus two-order WebSocket fallback smoke in Development, Staging and Production.
+- Real Swagger-driven order delivery across Chrome and the native iPhone 17 simulator at the same time. A second order remained at version 0. Backend subscriber counts returned to zero.
+- TypeScript, Expo lint, Expo Doctor (20/20), iOS and Android bundle exports.
+- Both Mermaid diagrams, all Bicep environment templates and workflow validation.
+- NuGet and browser-test package audits with zero findings. Expo's dependency tree reports three moderate advisories.
+
+All six checks on [infrastructure PR #3](https://github.com/build-with-tayel/realtime-web-transport/pull/3) passed, including the Linux-native HTTP/3 browser job. Azure deployment remains disabled pending an authorized, authenticated subscription and live hosting verification.
+
+## Video recording
+
+Recording link: To be added after recording.
+
+Suggested demonstration:
+
+1. Show the two local listeners, successful exact HTTP/3 probe and transport capability response.
+2. Run the Expo app and create an order. Show its WebSocket fallback badge.
+3. Open the Chrome WebTransport companion, enter the same order ID and connect.
+4. Advance the order three times in Swagger, showing both clients receiving the same status and version updates.
+5. Show the Delivered state, stream completion, normal WebSocket closure and zero subscribers.
+6. Explain the bidirectional subscribe stream, unidirectional status stream, datagram API boundary and Azure fallback hosting decision.
