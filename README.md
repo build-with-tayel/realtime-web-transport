@@ -19,7 +19,7 @@ Kestrel's WebTransport API is experimental and has known compatibility limitatio
 ### Local transport decision
 
 - **WebTransport:** browser demo over HTTP/3, using the experimental Kestrel feature. The endpoint is enabled in Development with QUIC available.
-- **WebSocket fallback:** native Expo order tracking through the `/ws-fallback` endpoint, with independent connection labels and diagnostics.
+- **WebSocket fallback:** native Expo order tracking through the `/ws-fallback` endpoint, with independent connection labels and diagnostics. The Expo app displays a capability badge and live progress.
 - **Azure:** plan the fallback hosting path. Native WebTransport requires a separately validated hosting path with end-to-end UDP/QUIC support. Cloud deployment remains deferred.
 
 Both endpoints consume the same order snapshots and message contract through a per-order subscription registry.
@@ -150,6 +150,43 @@ WebTransport heartbeat (send every five seconds on the open subscribe stream):
 The server waits up to ten seconds for the initial subscription, sends the current snapshot and publishes only newer versions for that order. It closes a delivered subscription and unregisters it upon disconnect. WebTransport uses a 15-second heartbeat timeout to bound cleanup even if the experimental implementation delays a close notification. WebSocket uses protocol-level keepalive pings and close handshakes.
 
 Contract records are in [Contracts/Transport](apps/backend/Contracts/Transport). The status and version originate from the in-memory order store.
+
+## Expo mobile application
+
+With the backend running, start the Expo SDK 58 app:
+
+```sh
+cd apps/mobile
+npm ci
+cp .env.example .env.local
+npm run ios
+```
+
+The app uses the WebSocket fallback capability verified in Expo Go. The native transport badge displays **WebSocket fallback**, while the browser companion demonstrates native WebTransport.
+
+The iOS simulator uses `http://localhost:5069` for REST and `ws://localhost:5069/ws-fallback` for updates. Set `EXPO_PUBLIC_API_URL` and the optional `EXPO_PUBLIC_WS_FALLBACK_URL` in `.env.local`. If the socket URL is omitted, the app derives the WS(S) scheme and fallback path from the API URL. For Android emulators use `10.0.2.2` instead of localhost. For physical devices bind the development HTTP listener to a LAN-accessible address with `Kestrel__Endpoints__Http__Url=http://0.0.0.0:5069` and set both URLs to the computer's LAN address.
+
+1. Tap **Create order**. Each order card shows the status, version, progress and connection state.
+2. Advance the order in Swagger using its ID.
+3. Observe the four versions through Delivered. The completed order's socket closes automatically.
+
+Each active order opens its own subscription. The client waits for a valid initial snapshot, reconnects with bounded exponential backoff on transport failures, ignores older or duplicate versions, and closes sockets and timers when delivered or unmounted. If the server rejects the order, the card displays Failed and stops retrying. Reconnecting receives the latest snapshot.
+
+Native iOS verification covered all four states, a forced five-second socket interruption with an advance during the outage, a recovered current snapshot and subscriber cleanup after delivery and app termination.
+
+```sh
+npm run lint
+npx tsc --noEmit
+npx expo-doctor
+```
+
+## Backend tests
+
+```sh
+dotnet test apps/backend/OrderTracker.sln
+```
+
+The xUnit project covers message contracts and validation, targeted subscriptions, concurrent advances, terminal state stability, shared stream behavior for both transport kinds, cancellation and actual WebSocket fallback endpoint integration through ASP.NET TestServer. The native HTTP/3 WebTransport endpoint is also exercised by the Chrome browser companion and the capability spike.
 
 ## Format and build
 
