@@ -1,0 +1,34 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Backend: Debug API",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "backend: build",
+      "program": "${workspaceFolder}/apps/backend/bin/Debug/net11.0/OrderTracker.dll",
+      "cwd": "${workspaceFolder}/apps/backend",
+      "stopAtEntry": false,
+      "env": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      },
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Backend: Debug API (macOS QUIC)",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "backend: build",
+      "program": "${workspaceFolder}/apps/backend/bin/Debug/net11.0/OrderTracker.dll",
+      "cwd": "${workspaceFolder}/apps/backend",
+      "stopAtEntry": false,
+      "env": {
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "DYLD_LIBRARY_PATH": "/opt/homebrew/opt/libmsquic/lib"
+      },
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ]
+}
