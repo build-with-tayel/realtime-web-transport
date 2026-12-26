@@ -14,7 +14,7 @@ public sealed class ResponseExampleTransformer : IOpenApiOperationTransformer
                 SetExample(operation, "200", "application/json", """{"status":"Healthy"}""");
                 break;
             case "GetTransport":
-                SetExample(operation, "200", "application/json", """{"protocol":"HTTP/3","isHttps":true,"quicSupported":true}""");
+                SetExample(operation, "200", "application/json", """{"protocol":"HTTP/3","isHttps":true,"quicSupported":true,"webTransportEnabled":true}""");
                 break;
             case "CreateOrder":
                 SetExample(operation, "201", "application/json",

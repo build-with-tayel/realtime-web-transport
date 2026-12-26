@@ -2,6 +2,7 @@ using OrderTracker.Contracts.Transport;
 using OrderTracker.Interfaces.Orders;
 using OrderTracker.Models.Orders;
 using OrderTracker.Models.Transport;
+using OrderTracker.Services.Observability;
 
 namespace OrderTracker.Services.Transport;
 
@@ -23,6 +24,7 @@ public sealed class OrderStreamService(IOrderStore store, OrderSubscriptionRegis
         }
 
         await send(TransportMessages.Snapshot(current), cancellationToken);
+        TransportMetrics.SnapshotSent(transport);
         if (current.Status == OrderStatus.Delivered)
         {
             return;
@@ -36,6 +38,7 @@ public sealed class OrderStreamService(IOrderStore store, OrderSubscriptionRegis
             }
 
             await send(TransportMessages.Snapshot(update), cancellationToken);
+            TransportMetrics.SnapshotSent(transport);
             current = update;
 
             if (current.Status == OrderStatus.Delivered)

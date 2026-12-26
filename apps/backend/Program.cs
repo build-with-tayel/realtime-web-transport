@@ -1,19 +1,24 @@
 using System.Net.Quic;
 using System.Security.Cryptography;
 using System.Text.Json.Serialization;
+using Azure.Monitor.OpenTelemetry.AspNetCore;
+using OpenTelemetry.Metrics;
 using OrderTracker.Contracts.Health;
 using OrderTracker.Endpoints.Diagnostics;
 using OrderTracker.Endpoints.Orders;
 using OrderTracker.Endpoints.Transport;
 using OrderTracker.Interfaces.Orders;
 using OrderTracker.OpenApi;
+using OrderTracker.Services.Observability;
 using OrderTracker.Services.Orders;
 using OrderTracker.Services.Transport;
 
 var builder = WebApplication.CreateBuilder(args);
 
 bool quicSupported = QuicListener.IsSupported;
-using var developmentCertificate = builder.Environment.IsDevelopment() && quicSupported
+bool webTransportEnabled = builder.Environment.IsDevelopment() && quicSupported &&
+    builder.Configuration.GetValue("Transport:EnableExperimentalWebTransport", true);
+using var developmentCertificate = webTransportEnabled
     ? DevelopmentTransportCertificate.Create()
     : null;
 
@@ -27,6 +32,14 @@ if (developmentCertificate is not null)
     AppContext.SetSwitch("Microsoft.AspNetCore.Server.Kestrel.Experimental.WebTransportAndH3Datagrams", true);
     builder.WebHost.ConfigureKestrel(options =>
         options.ConfigureHttpsDefaults(https => https.ServerCertificate = developmentCertificate));
+}
+
+string? applicationInsightsConnectionString = builder.Configuration["APPLICATIONINSIGHTS_CONNECTION_STRING"];
+if (!string.IsNullOrWhiteSpace(applicationInsightsConnectionString))
+{
+    builder.Services.AddOpenTelemetry().UseAzureMonitor(options =>
+        options.ConnectionString = applicationInsightsConnectionString);
+    builder.Services.ConfigureOpenTelemetryMeterProvider((_, meter) => meter.AddMeter(TransportMetrics.MeterName));
 }
 
 builder.Services.AddSingleton<OrderSubscriptionRegistry>();
@@ -44,7 +57,8 @@ builder.Services.ConfigureHttpJsonOptions(options =>
 
 var app = builder.Build();
 
-app.Logger.LogInformation("QUIC listener support: {QuicSupported}", quicSupported);
+app.Logger.LogInformation("QUIC listener support: {QuicSupported}. Experimental WebTransport enabled: {WebTransportEnabled}",
+    quicSupported, webTransportEnabled);
 if (developmentCertificate is not null)
 {
     app.Logger.LogInformation("Development certificate SHA-256 (Base64): {CertificateHash}",
@@ -82,7 +96,7 @@ app.MapGet("/health", () => TypedResults.Ok(new HealthResponse("Healthy")))
     .WithDescription("Returns a small readiness response for the order API.")
     .WithTags("Health")
     .Produces<HealthResponse>(StatusCodes.Status200OK);
-app.MapTransportEndpoint();
+app.MapTransportEndpoint(webTransportEnabled);
 app.MapCreateOrderEndpoint();
 app.MapGetOrderEndpoint();
 app.MapAdvanceOrderEndpoint();

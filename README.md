@@ -50,7 +50,7 @@ dotnet run --project apps/backend
 | `http://localhost:5069` | HTTP/1.1 REST helpers and WebSocket fallback |
 | `https://localhost:7069` | TLS with HTTP/1.1, HTTP/2 and HTTP/3 when QUIC is available |
 
-When QUIC is available, Development generates an in-memory ECDSA certificate valid for ten days with a new SHA-256 fingerprint on each start. Use the printed fingerprint for exact certificate pinning. This also avoids the TLS handshake failure observed with the default RSA development certificate on the tested macOS/MsQuic setup. On systems without QUIC, Kestrel uses its ordinary HTTPS development certificate and TCP HTTP protocols.
+When experimental WebTransport is enabled in Development, the backend generates an in-memory ECDSA certificate valid for ten days with a new SHA-256 fingerprint on each start. Use the printed fingerprint for exact certificate pinning. This also avoids the TLS handshake failure observed with the default RSA development certificate on the tested macOS/MsQuic setup. On systems without QUIC, Kestrel uses its ordinary HTTPS development certificate and TCP HTTP protocols.
 
 ### Verify the negotiated HTTP version
 
@@ -63,7 +63,7 @@ dotnet run --project spikes/Http3Probe -- \
 Expected HTTP/3 output:
 
 ```json
-{"protocol":"HTTP/3","isHttps":true,"quicSupported":true}
+{"protocol":"HTTP/3","isHttps":true,"quicSupported":true,"webTransportEnabled":true}
 ```
 
 The probe uses `RequestVersionExact`, so any protocol downgrade fails the request. The certificate check compares the precise SHA-256 fingerprint.
@@ -196,3 +196,27 @@ dotnet build apps/backend/OrderTracker.sln
 dotnet build spikes/WebTransportProbe
 dotnet build spikes/Http3Probe
 ```
+
+## Azure infrastructure and CI/CD
+
+Subscription-scoped Bicep provisions independent dev, staging and prod resource groups with Linux App Service, Application Insights and Log Analytics. Azure hosting supports the explicitly labeled **WebSocket fallback** through the default HTTPS hostname and WSS upgrade. The native WebTransport demonstration remains local until an end-to-end QUIC host is verified.
+
+The CI quality workflow checks pull-request title, description and promotion path, backend build/format/tests, both capability-probe builds, mobile typecheck/lint/Expo Doctor, platform bundles, NuGet and npm dependency audits, and all Bicep environments.
+
+Automated transport checks exercise the WebSocket fallback on a hosted-style HTTP/1.1 listener and native WebTransport over HTTP/3 using MsQuic and Chromium in a separate local CI job.
+
+To run the smoke checks against the running development backend:
+
+```sh
+node scripts/smoke-fallback.mjs
+
+npm --prefix scripts ci
+cd scripts
+npx playwright install --no-shell chromium
+cd ..
+npm --prefix scripts run smoke:webtransport
+```
+
+The fallback smoke verifies two independent orders, all four versions and normal closure. The native smoke checks the experimental endpoint configuration, Chrome-compatible WebTransport connection, all four versions and stream completion. It requires QUIC support. Set `PLAYWRIGHT_BROWSER_CHANNEL=chrome` to use an installed Chrome browser.
+
+Deployment workflows are prepared for dev, staging and prod. Automatic deployment remains disabled. See [Azure deployment preparation](docs/azure-deployment.md) for environment configuration, TLS, pricing, OIDC, what-if and diagnostics.

@@ -1,0 +1,12 @@
+{
+  "name": "webtransport-smoke-tests",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "smoke:webtransport": "node smoke-webtransport.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1"
+  }
+}
