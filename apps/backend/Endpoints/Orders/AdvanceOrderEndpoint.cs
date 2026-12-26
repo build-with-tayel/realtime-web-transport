@@ -11,7 +11,7 @@ public static class AdvanceOrderEndpoint
         endpoints.MapPost("/orders/{id}/advance", AdvanceOrder)
             .WithName("AdvanceOrder")
             .WithSummary("Advance an order")
-            .WithDescription("Advances the order one step and increments its version. Delivered orders retain their final version.")
+            .WithDescription("Advances the order one step, increments its version and publishes the snapshot to active subscribers. Delivered orders retain their final version.")
             .WithTags("Orders")
             .Produces<Order>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status404NotFound);

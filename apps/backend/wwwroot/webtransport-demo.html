@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>WebTransport order stream</title>
+  <style>
+    body { max-width: 760px; margin: 3rem auto; padding: 0 1.25rem; font: 16px/1.5 system-ui, sans-serif; color: #0f172a; background: #f8fafc; }
+    h1 { margin: 0 0 .5rem; font-size: 2rem; }
+    form { display: flex; align-items: end; flex-wrap: wrap; gap: .75rem; margin: 1.5rem 0; }
+    label { display: grid; gap: .35rem; font-weight: 600; }
+    input, button { font: inherit; padding: .65rem .85rem; border-radius: .5rem; border: 1px solid #94a3b8; }
+    button { background: #2563eb; color: white; border-color: #2563eb; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: default; }
+    #disconnect { background: white; color: #0f172a; border-color: #94a3b8; }
+    pre { min-height: 160px; padding: 1rem; background: #fff; border: 1px solid #cbd5e1; border-radius: .75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+    a { color: #1d4ed8; }
+  </style>
+</head>
+<body>
+  <h1>WebTransport order stream</h1>
+  <p>Create an order in <a href="/swagger/index.html" target="_blank" rel="noopener">Swagger</a>, connect using its ID, then advance it.</p>
+  <form id="form">
+    <label>Order ID<input id="orderId" value="ORD-0001" required></label>
+    <button id="connect" type="submit">Connect</button>
+    <button id="disconnect" type="button" disabled>Disconnect</button>
+  </form>
+  <p id="connection" role="status">Disconnected</p>
+  <pre id="messages" aria-live="polite"></pre>
+  <script type="module">
+    const form = document.querySelector('#form');
+    const orderId = document.querySelector('#orderId');
+    const connect = document.querySelector('#connect');
+    const disconnect = document.querySelector('#disconnect');
+    const connection = document.querySelector('#connection');
+    const messages = document.querySelector('#messages');
+    let activeTransport;
+    let activeWriter;
+
+    disconnect.addEventListener('click', async () => {
+      try { await activeWriter?.close(); } catch { /* The session may have ended. */ }
+      activeTransport?.close();
+    });
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      connect.disabled = true;
+      orderId.disabled = true;
+      messages.textContent = '';
+      connection.textContent = 'Connecting';
+      let transport;
+      let writer;
+      let heartbeatTimer;
+      try {
+        const response = await fetch('/webtransport-config');
+        if (!response.ok) throw new Error('WebTransport configuration unavailable.');
+        const { url, certificateHash } = await response.json();
+        transport = new WebTransport(url, {
+          serverCertificateHashes: [{ algorithm: 'sha-256', value: Uint8Array.from(atob(certificateHash), character => character.charCodeAt(0)) }]
+        });
+        activeTransport = transport;
+        disconnect.disabled = false;
+        // Observe possible handshake rejection as well as the ready promise.
+        void transport.closed.catch(() => {});
+        const timer = setTimeout(() => transport.close(), 10000);
+        try {
+          await transport.ready;
+        } finally {
+          clearTimeout(timer);
+        }
+
+        const subscription = await transport.createBidirectionalStream();
+        writer = subscription.writable.getWriter();
+        activeWriter = writer;
+        const encoder = new TextEncoder();
+        await writer.write(encoder.encode(JSON.stringify({ type: 'subscribe', orderId: orderId.value }) + '\n'));
+        const scheduleHeartbeat = () => {
+          heartbeatTimer = setTimeout(async () => {
+            try {
+              await writer.write(encoder.encode('{"type":"ping"}\n'));
+              if (activeTransport === transport) scheduleHeartbeat();
+            } catch {
+              transport.close();
+            }
+          }, 5000);
+        };
+        scheduleHeartbeat();
+        const streams = transport.incomingUnidirectionalStreams.getReader();
+        const { value: statusStream, done } = await streams.read();
+        if (done) throw new Error('The server closed before opening a status stream.');
+
+        connection.textContent = 'Connected (HTTP/3 WebTransport)';
+        const reader = statusStream.getReader();
+        const decoder = new TextDecoder();
+        let pending = '';
+        let delivered = false;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          pending += decoder.decode(value, { stream: true });
+          let newline;
+          while ((newline = pending.indexOf('\n')) >= 0) {
+            const line = pending.slice(0, newline);
+            pending = pending.slice(newline + 1);
+            const message = JSON.parse(line);
+            messages.textContent += JSON.stringify(message) + '\n';
+            delivered ||= message.type === 'status' && message.status === 'Delivered';
+          }
+        }
+        connection.textContent = delivered ? 'Completed' : 'Stream closed';
+      } catch (error) {
+        connection.textContent = 'Disconnected';
+        messages.textContent += String(error) + '\n';
+      } finally {
+        clearTimeout(heartbeatTimer);
+        try { await writer?.close(); } catch { /* The session may already be closed. */ }
+        transport?.close();
+        activeTransport = undefined;
+        activeWriter = undefined;
+        connect.disabled = false;
+        disconnect.disabled = true;
+        orderId.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
