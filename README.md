@@ -2,6 +2,21 @@
 
 An educational order tracker exploring WebTransport over HTTP/3 and a separately identified WebSocket fallback for mobile clients.
 
+WebTransport is a modern client-server transport API and protocol that primarily uses HTTP/3 over QUIC. It supports multiple independent reliable streams and unreliable datagrams within a session. An HTTP/2 mapping is also being developed, with different transport guarantees. [WebTransport API](https://developer.mozilla.org/en-US/docs/Web/API/WebTransport_API) · [HTTP/2 specification draft](https://datatracker.ietf.org/doc/draft-ietf-webtrans-http2/)
+
+## Real-time series
+
+Follow the same order-tracking demo across eight techniques.
+
+- [01 · Short polling](https://github.com/build-with-tayel/realtime-short-polling/blob/dev/README.md)
+- [02 · Long polling](https://github.com/build-with-tayel/realtime-long-polling/blob/dev/README.md)
+- [03 · Server-Sent Events](https://github.com/build-with-tayel/realtime-sse/blob/dev/README.md)
+- [04 · WebSockets](https://github.com/build-with-tayel/realtime-websockets/blob/dev/README.md)
+- [05 · SignalR](https://github.com/build-with-tayel/realtime-signalr/blob/dev/README.md)
+- [06 · Azure Web PubSub](https://github.com/build-with-tayel/realtime-managed-pubsub/blob/dev/README.md)
+- [07 · gRPC streaming](https://github.com/build-with-tayel/realtime-gRPC/blob/dev/README.md)
+- **08 · WebTransport (current)**
+
 ## Architecture
 
 WebTransport provides long-lived sessions over HTTP/3, which runs on QUIC with encrypted UDP transport. A session can carry independent reliable streams in either direction and can also support unreliable datagrams. The browser demo exercises reliable streams, while the native Expo app uses a persistent WebSocket over TCP.
@@ -293,7 +308,33 @@ The fallback smoke verifies two independent orders, all four versions and normal
 
 Deployment workflows are prepared for dev, staging and prod. Automatic deployment remains disabled. See [Azure deployment preparation](docs/azure-deployment.md) for environment configuration, TLS, pricing, OIDC, what-if and diagnostics.
 
-## WebTransport vs. WebSocket
+## Trade-offs and comparison
+
+### Pros
+
+| Advantage | What it means |
+|---|---|
+| Independent streams | QUIC avoids TCP-style head-of-line blocking across streams. Loss delays streams whose data needs retransmission, while unrelated streams can continue, subject to shared congestion and flow control. |
+| Unreliable datagrams | QUIC datagrams carry time-sensitive messages without transport-level retransmission. Game positions, telemetry and selected media updates can tolerate loss when newer data supersedes older data. |
+| Fast connection setup and mobility | QUIC integrates TLS with its transport handshake and supports session resumption. Connection IDs enable migration between network paths when supported, such as switching from Wi-Fi to cellular. |
+| Simpler client-to-server setup than WebRTC | For direct communication with a known server, WebTransport avoids requiring the WebRTC offer/answer and ICE/STUN/TURN workflow. Applications can define their own data formats and media handling. |
+| Modern browser availability | The WebTransport API reached Baseline in March 2026, with support across current major browsers. Older versions, native mobile runtimes and individual API features still require compatibility checks. |
+
+See [QUIC transport (RFC 9000)](https://www.rfc-editor.org/rfc/rfc9000.html), [QUIC datagrams (RFC 9221)](https://www.rfc-editor.org/rfc/rfc9221.html) and [MDN WebTransport API](https://developer.mozilla.org/en-US/docs/Web/API/WebTransport_API).
+
+### Cons
+
+| Disadvantage | What it means |
+|---|---|
+| Server and infrastructure compatibility | QUIC and WebTransport support varies across backend runtimes, reverse proxies, CDNs and cloud ingress. HTTP/3 support alone does not establish WebTransport session support. |
+| UDP restrictions and fallback behavior | Restrictive networks can block or throttle UDP. Applications need an explicit compatibility strategy. HTTP/2 WebTransport is under development and uses reliable TCP delivery, so it cannot provide QUIC's loss-independent streams or unreliable network delivery. WebSocket fallback also uses reliable messages. |
+| Application complexity | Applications manage stream lifecycle, framing, backpressure, ordering across streams and recovery. Datagram users must decide how to handle loss, duplication, stale messages and any application-level retries. |
+| CPU and observability trade-offs | QUIC's encryption and transport processing can increase CPU demand depending on implementation and workload. Encrypted transport metadata limits traditional passive network inspection, making endpoint telemetry important. |
+| Older clients and interoperability | Legacy browsers, mobile runtimes and experimental server libraries may require fallback. Protocol versions, certificate handling, UDP reachability and actual client-server interoperability need validation. |
+
+See [WebTransport over HTTP/2 draft](https://datatracker.ietf.org/doc/draft-ietf-webtrans-http2/), [QUIC applicability (RFC 9308)](https://www.rfc-editor.org/rfc/rfc9308.html) and [streaming media operational considerations (RFC 9317)](https://www.rfc-editor.org/rfc/rfc9317.html).
+
+### WebTransport vs. WebSocket
 
 | Aspect | Browser WebTransport | Expo WebSocket fallback |
 | --- | --- | --- |
@@ -311,7 +352,7 @@ Deployment workflows are prepared for dev, staging and prod. Automatic deploymen
 
 QUIC's independent streams can reduce head-of-line blocking between streams when packet loss occurs. Congestion and flow control still affect the shared connection, and each reliable stream preserves byte ordering. The local smoke tests established functional delivery and protocol negotiation. Quantitative latency, throughput and packet-loss comparisons require controlled benchmarks. See [QUIC transport (RFC 9000)](https://www.rfc-editor.org/rfc/rfc9000.html) and [QUIC applicability (RFC 9308)](https://www.rfc-editor.org/rfc/rfc9308.html).
 
-### Trade-offs
+### How this demo handles transport and recovery
 
 - **Latency and concurrency:** HTTP/3 gives independent streams and opportunities for efficient transport multiplexing. This simple order feed uses a single subscription per order and therefore has limited opportunity to benefit from multiple concurrent streams.
 - **Delivery semantics:** Reliable streams are appropriate for these state updates. Versioned current snapshots support recovery after disconnects, while full event replay would require durable storage.
@@ -320,7 +361,15 @@ QUIC's independent streams can reduce head-of-line blocking between streams when
 - **Hosting and cost:** Azure App Service has a prepared single-worker fallback configuration. The estimated Linux B1 hosting cost is $12.41/month per environment before telemetry and traffic charges ([cost estimate](docs/azure-deployment.md#estimated-monthly-cost)). Native WebTransport hosting requires a separately verified QUIC-capable ingress path; its cost has not been estimated.
 - **Operational complexity:** The local native transport needs MsQuic, TLS, UDP reachability and session/stream diagnostics. The fallback uses the platform-managed HTTPS/WSS certificate and established WebSocket infrastructure.
 
-**Verdict:** WebTransport is a compelling experiment for clients that need concurrent independent streams and potentially unreliable real-time data. For this order tracker, the WebSocket fallback provides an established native mobile path and a simpler Azure hosting model. The browser companion establishes the real HTTP/3 path on tested platforms.
+### When to use WebTransport
+
+- Low-latency multiplayer games that mix reliable commands with disposable position updates.
+- Custom live media or AI streaming workloads that need independent control, data or media streams and can tolerate loss for selected messages.
+- Multiplexed real-time communication where independent stream progress and QUIC connection mobility are valuable.
+
+For standard CRUD, REST/JSON remains a straightforward choice. [WebSockets](https://github.com/build-with-tayel/realtime-websockets/blob/dev/README.md) fit chat and general bidirectional messaging, while [SSE](https://github.com/build-with-tayel/realtime-sse/blob/dev/README.md) fits one-way browser feeds.
+
+This order tracker demonstrates reliable WebTransport streams in the browser and uses the WebSocket fallback for native Expo clients. Application-level datagram delivery and live native WebTransport cloud hosting remain deferred.
 
 ## Final verification
 
